@@ -79,6 +79,30 @@ def sanitize_username(user_id: str) -> str:
     return name
 
 
+def _refresh_server_groups(pw: pwd.struct_passwd) -> None:
+    """Give the server the user's primary group when it lacks it.
+
+    After a restart the server starts with only its own primary group, while
+    the account already exists, so the create path below never runs. Mirrors
+    upstream v0.18.2 ``_workspace_gid``.
+    """
+    import grp
+
+    if os.geteuid() == 0 or pw.pw_gid in os.getgroups():
+        return
+    server = pwd.getpwuid(os.geteuid())
+    try:
+        group = grp.getgrgid(pw.pw_gid)
+    except KeyError:
+        return
+    try:
+        if server.pw_name not in group.gr_mem and server.pw_gid != pw.pw_gid:
+            _run_privileged(["usermod", "-aG", group.gr_name, server.pw_name])
+        os.setgroups(os.getgrouplist(server.pw_name, server.pw_gid))
+    except (PermissionError, subprocess.CalledProcessError) as exc:
+        log.warning("Could not refresh supplementary groups for %s: %s", pw.pw_dir, exc)
+
+
 def ensure_os_user(username: str) -> str:
     """Create the OS user if it doesn't exist (idempotent).
 
@@ -89,9 +113,11 @@ def ensure_os_user(username: str) -> str:
     """
     try:
         pw = pwd.getpwnam(username)
-        return pw.pw_dir
     except KeyError:
         pass  # User doesn't exist yet — create below
+    else:
+        _refresh_server_groups(pw)
+        return pw.pw_dir
 
     log.info("Provisioning OS user: %s", username)
     _run_privileged(["useradd", "-m", "-s", "/bin/bash", username])
